@@ -22,11 +22,15 @@ POINTS = ("close", "close_for_full_sync", "sync_collection")
 
 
 def install(get_engine: Callable[[], Any], log: Callable[[str], None],
-            serial: Callable[[], Any] = contextlib.nullcontext) -> list[tuple[str, Any]]:
+            serial: Callable[[], Any] = contextlib.nullcontext,
+            before: Callable[[str], Any] = lambda name: None,
+            after: Callable[[str], Any] = lambda name: None) -> list[tuple[str, Any]]:
     """Wrap the points. Returns [(name, previous)] for uninstall(). `serial()`
     gives the add-on's lock as a context manager: the restore (sync_collection
     runs on a worker thread) never interleaves with a main-thread hide. It is
-    released before the wrapped method runs."""
+    released before the wrapped method runs. For the engine's own collection
+    only, `before(name)` is called first and `after(name)` once the wrapped
+    method has returned or raised: every before() is matched by one after()."""
     from anki.collection import Collection
 
     done = []
@@ -38,18 +42,33 @@ def install(get_engine: Callable[[], Any], log: Callable[[str], None],
         def make(name: str, prev: Callable) -> Callable:
             @functools.wraps(prev)
             def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+                own = False
                 try:
-                    with serial():
-                        eng = get_engine()
-                        if eng is not None and getattr(eng, "col", None) is self and \
-                                (eng.state.get("hidden") or eng.state.get("pulled")):
-                            n = len(eng.state.get("hidden") or {})
-                            eng.restore_all()
-                            log(f"safety net: put back {n} hidden card(s) before Collection.{name}"
-                                " (the hook that should have done it did not run)")
+                    # only the add-on's own collection: any other one (a backup,
+                    # an import, a throwaway test collection) closes or syncs
+                    # without waiting for the lock
+                    eng = get_engine()
+                    if eng is not None and getattr(eng, "col", None) is self:
+                        own = True
+                        before(name)  # (the GUI notes that a sync / close is under way)
+                        with serial():
+                            eng = get_engine()
+                            if eng is not None and getattr(eng, "col", None) is self and \
+                                    (eng.state.get("hidden") or eng.state.get("pulled")):
+                                n = len(eng.state.get("hidden") or {})
+                                eng.restore_all()
+                                log(f"safety net: put back {n} hidden card(s) before Collection.{name}"
+                                    " (the hook that should have done it did not run)")
                 except Exception:
                     log(f"safety net before Collection.{name} failed:\n{traceback.format_exc()}")
-                return prev(self, *args, **kwargs)
+                try:
+                    return prev(self, *args, **kwargs)
+                finally:
+                    if own:
+                        try:
+                            after(name)  # (and that it is over, also when it failed)
+                        except Exception:
+                            log(f"safety net after Collection.{name} failed:\n{traceback.format_exc()}")
 
             wrapper._brb_safety = True  # type: ignore[attr-defined]
             return wrapper

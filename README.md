@@ -2,7 +2,7 @@
 
 An Anki add-on that shows the day's due reviews in fixed-size batches (25 cards by default), one batch at a time. When a batch is finished, the next one follows. Your scheduling is not changed: all reviews stay due, in Anki's normal order. The cards of the other batches are only kept out of sight for the moment.
 
-![The deck list with Batch Reviews turned on: a row of boxes per deck, two batches done, the third in progress](screenshots/deck-list.png)
+![The deck list with Batch Reviews turned on: Due shows 75 reviews left today for Spanish, Batch shows the 15 left in the current batch, and the boxes show two batches done and the third in progress](screenshots/01-deck-list.png)
 
 ## What it does
 
@@ -14,6 +14,9 @@ An Anki add-on that shows the day's due reviews in fixed-size batches (25 cards 
   - dark blue: done
   - a ring marks each deck's current batch (a dotted ring if that deck is not the one being studied in its tree right now)
 - Every deck has its own batches, at every level. Opening a deck to study gives that deck's own batches.
+- The deck list gets a fourth column, **Batch**: what is left of the current batch (the purple numbers). **Learn** and **Due** keep showing the whole day, the same numbers Anki shows with batching off, and count down as you review. **New** is Anki's own number.
+- The deck's study screen has a **Batch** line under the review count, and the bar above Show Answer reads New + Learn + Due + Batch. When the card you are answering is a review, Batch is underlined together with Due.
+- With batching OFF, every screen looks exactly as it does without the add-on.
 - An optional pause screen between batches: "Batch is done. Press Space or Enter to move to the next batch."
 - A batch counts as finished only when its relearning cards (cards you pressed Again on) are done for the day too.
 
@@ -42,17 +45,27 @@ On the deck list:
 
 In the reviewer's bottom bar, clicking another box switches to that batch at once.
 
-![The reviewer: a card's question, with the deck's batches in the bottom bar](screenshots/review.png)
+![The review screen: the deck's batches and the numbers 6 + 5 + 75 + 15 (New + Learn + Due + Batch) above Show Answer](screenshots/02-review.png)
 
-![The pause screen between two batches](screenshots/pause.png)
+![The pause screen between two batches](screenshots/03-pause.png)
 
-The grid with the tree opened two levels:
+The deck's study screen shows the day's total under To Review and what is left of the current batch under Batch:
 
-![The grid expanded: Spanish, its subdecks Grammar and Vocabulary, and their subdecks, each with its own batches](screenshots/deck-list-expanded.png)
+![The study screen for Spanish: New 6, Learning 5, To Review 75, Batch 15](screenshots/04-study-screen.png)
 
-The same in Anki's dark theme:
+If you also use the More Overview Stats add-on, the Batch line appears in its table, right under Review:
 
-![The expanded grid in the dark theme](screenshots/deck-list-expanded-dark.png)
+![The study screen with More Overview Stats: a Batch row under Review](screenshots/05-study-screen-more-overview-stats.png)
+
+With batching turned off, the Batch column and the boxes go away, and New, Learn and Due stay exactly as they were:
+
+![The deck list with Batch OFF: plain Anki, three columns](screenshots/06-deck-list-batch-off.png)
+
+In Anki's dark theme:
+
+![The deck list in the dark theme](screenshots/07-deck-list-dark.png)
+
+![The review screen in the dark theme](screenshots/08-review-dark.png)
 
 ## Settings
 
@@ -68,7 +81,7 @@ Tools > Add-ons > select Batch Reviews > Config.
 ## Requirements
 
 - Anki 25.07 or newer, with the v3 scheduler (the default in current Anki).
-- Tested on Anki 25.07, 25.09, 26.05, 26.08 and 26.09.4 on Linux, and on 26.09.4 on Windows. Not tested on macOS.
+- Tested on Anki 25.07, 25.09, 26.05, 26.08 and 26.09.4 on Linux, and on 26.09.4 on Windows. This version was not tested on macOS.
 - At startup the add-on checks that your Anki behaves the way it expects. If it does not (for example, the v3 scheduler is off, or a newer Anki changed something the add-on needs), the toolbar link reads **Batch: unavailable** and the add-on does nothing. Click the link to see the reason.
 
 ## How it works
@@ -89,7 +102,7 @@ After a sync it hides the later batches again. So other devices always see the f
 
 A card is only put back if it is still exactly as the add-on left it. If something unexpected happens, the add-on switches itself off, puts every card back and writes the details to its log.
 
-Cards in filtered decks are left alone: they are not put into batches and never hidden. A filtered deck inside a batched deck shows its own cards as usual, so that deck's Due count can be larger than its batch.
+Cards in filtered decks are left alone: they are not put into batches and never hidden. A filtered deck inside a batched deck shows its own cards as usual; the filtered deck's own Batch number is 0, and its cards are counted in the numbers of the deck it sits in.
 
 ## Good habits and known limits
 
@@ -98,7 +111,8 @@ Cards in filtered decks are left alone: they are not put into batches and never 
 - **After a crash**, hidden cards come back the next time Anki opens the profile. If the add-on's record of hidden cards is lost (rare), they come back at Anki's next day rollover. The Unbury button on the deck's overview brings them back at once, but it also unburies cards you buried yourself.
 - **Automatic backups** that Anki makes during a session can contain the hidden state. If you restore such a backup, the hidden cards come back at the next day rollover, or at once with Unbury.
 - **Undo:** Ctrl+Z undoes your answers, including the one that finished a batch (also on the pause screen). But Anki's earlier undo history (for example a filtered deck's Empty, or an edit) is cleared whenever the add-on changes which cards are hidden: a new batch, clicking a box, opening another deck in the same tree, or a sync.
-- **The Due column** on the deck list counts only the cards of the current batch (except for cards of a filtered deck inside a batched deck, see "How it works").
+- **The numbers:** Learn and Due show the whole day and Batch the current batch. If the add-on cannot work out the day's totals with certainty, it leaves Anki's own numbers on the screen and shows no Batch number; batching itself goes on.
+- **"Show remaining card count":** if you turned this off in Anki's preferences, the review screen shows no numbers, only the boxes.
 - **Waiting relearning cards:** if a card you pressed Again on is not due yet, the batch is not finished. The grid then says "↻ N to redo · open <deck> and Study Now".
 
 ## FAQ

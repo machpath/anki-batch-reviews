@@ -89,6 +89,26 @@ import threading as _threading
 
 _lock = _threading.RLock()
 LOCK_WAIT_SECONDS = 10.0
+_depth = _threading.local()  # how many _serial blocks this thread is inside
+# Hand-overs of the collection: Collection.sync_collection / close_for_full_sync /
+# close running on the add-on's own collection (seen by the safety net, on any
+# thread). _handovers counts the calls in progress (each one is taken off when
+# it returns or raises, so it cannot be left over: a .colpkg export or another
+# add-on's sync has no sync_did_finish after it); _handover_seq counts the ones
+# that have started, so an entry point can tell that one began while it ran.
+_handovers = 0
+_handover_seq = 0
+_handover_guard = _threading.Lock()
+
+
+def _handover(starting: bool) -> None:
+    global _handovers, _handover_seq
+    with _handover_guard:
+        if starting:
+            _handovers += 1
+            _handover_seq += 1
+        else:
+            _handovers = max(0, _handovers - 1)
 
 
 class _serial:
@@ -97,20 +117,76 @@ class _serial:
     def __init__(self, where: str) -> None:
         self.where = where
         self.held = False
+        self.outer = False
+        self.seq = 0
+        self.again = False
 
     def __enter__(self) -> "_serial":
+        seq = _handover_seq
         try:
             self.held = _lock.acquire(timeout=LOCK_WAIT_SECONDS)
             if not self.held:
                 _log(f"{self.where}: lock not free after {LOCK_WAIT_SECONDS:.0f} s, going ahead")
         except Exception:
             self.held = False
+        depth = getattr(_depth, "n", 0)
+        _depth.n = depth + 1
+        self.outer = depth == 0
+        self.seq = seq
+        # (going ahead without the lock while a hand-over runs: whatever this
+        # entry point hides is put back when it ends)
+        self.again = not self.held and _handovers > 0
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        if self.held:
-            self.held = False
+        _depth.n = max(0, getattr(_depth, "n", 1) - 1)
+        try:
+            if self.outer and _threading.current_thread() is _threading.main_thread() and \
+                    (_suspended or closing or _handovers or _handover_seq != self.seq or self.again):
+                _restore_again(self.held)
+        finally:
+            if self.held:
+                self.held = False
+                _lock.release()
+
+
+def _restore_again(held: bool) -> None:
+    """Run when the main thread leaves its outermost entry point while the
+    add-on is paused for an update, removal or disabling, while the profile
+    closes, while the collection is being handed over (synced, exported or
+    closed through the methods the safety net watches), or when such a hand-over
+    began while the entry point ran. A thread doing the restore for one of
+    those may have gone ahead without the lock (it waited LOCK_WAIT_SECONDS for
+    an entry point stuck, e.g., in a hung disk write); whatever that entry
+    point still hid is recorded (engine._hide) and put back now, so nothing
+    stays hidden through it. Normally there is nothing left and this does
+    nothing. Nothing here outlasts the hand-over: once it is over, the next
+    entry point hides as usual. Under the lock: if this thread does not hold
+    it, it waits for it once more, and gives up (logged) rather than restore
+    beside another thread's restore."""
+    if not held:
+        try:
+            held = _lock.acquire(timeout=LOCK_WAIT_SECONDS)
+        except Exception:
+            held = False
+        if not held:
+            _log("putting back cards again skipped: lock still not free")
+            return
+        try:
+            _restore_again(True)
+        finally:
             _lock.release()
+        return
+    try:
+        if engine is not None and mw.col is not None and engine.col is mw.col and not unavailable \
+                and (engine.state.get("hidden") or engine.state.get("pulled")):
+            n = len(engine.state.get("hidden") or {})
+            engine.restore_all()
+            engine.save()
+            _log(f"put back {n} card(s) hidden while the collection was being synced, exported or closed")
+            _after_db_change()
+    except Exception:
+        _log(f"putting back cards again failed:\n{traceback.format_exc()}")
 
 
 def _serialised(fn: Callable) -> Callable:
@@ -128,17 +204,29 @@ def _show_tip(msg: str, period: int = 6000) -> None:
     _ui(lambda: tooltip(msg, period=period))
 
 
+_told_not_back = False  # the "could not put every card back" message was shown
+
+
 def _fail_open(where: str) -> None:
+    global _told_not_back
     _log(f"error in {where}:\n{traceback.format_exc()}")
+    back = True
     try:
         with _serial("fail open"):
             if engine is not None and mw.col is not None:
-                engine.disable_after_error()
+                back = bool(engine.disable_after_error())
     except Exception:
+        back = False
         _log(f"restore after error failed:\n{traceback.format_exc()}")
     _update_toolbar_label()
-    _show_tip("Batch Reviews ran into a problem and switched itself off; every card it had hidden is back. "
-              "Details: Tools > Add-ons > Batch Reviews > View Files > user_files > batch_reviews.log", 10000)
+    details = "Details: Tools > Add-ons > Batch Reviews > View Files > user_files > batch_reviews.log"
+    if back:
+        _show_tip(f"Batch Reviews ran into a problem and switched itself off; every card it had hidden is back. {details}",
+                  10000)
+    elif not _told_not_back:  # (once: the same problem tends to repeat at every step)
+        _told_not_back = True
+        _show_tip("Batch Reviews ran into a problem and switched itself off, but could not put back every card "
+                  "it had hidden. Those come back by themselves at Anki's next day rollover. " + details, 12000)
 
 
 def _guarded(fn: Callable) -> Callable:
@@ -307,6 +395,10 @@ def _probe_verdict(eng: BatchEngine) -> str | None:
     eng.redo_context = verdict.get("redo_context") or "card"
     if verdict.get("redo_problem"):
         _log_once("redo", f"waiting redos are not shown early on this Anki in some cases: {verdict['redo_problem']}")
+    global _display_probe_problem
+    _display_probe_problem = None if verdict.get("counts_ok") else (verdict.get("counts_problem") or "not checked")
+    if _display_probe_problem:
+        _log_once("display-probe", f"day totals not shown on this Anki (self-test): {_display_probe_problem}")
     if not verdict.get("ok"):
         return "self-test failed on this Anki version: " + "; ".join(str(p) for p in (verdict.get("problems") or ["unknown"]))
     return None
@@ -617,6 +709,8 @@ def _patch_reviewer_and_overview() -> None:
         return lambda: _overview_instead_of_congrats(inner)
 
     _wrap(r, "_get_next_v3_card", next_card)
+    if not _display_problem:
+        _wrap(r, "_remaining", lambda inner: lambda: _remaining(inner))
     _wrap(r, "nextCard", lambda inner: lambda: _next_card(r, inner))
     _wrap(r, "refresh_if_needed", lambda inner: lambda: _refresh_if_needed(r, inner))
     # the "u" shortcut, the bottom-bar button and the congrats page link all
@@ -912,7 +1006,8 @@ def on_top_toolbar_did_init_links(links: list[str], toolbar) -> None:
 # Grids
 ##########################################################################
 
-from .render import CSS, JS, PATCH_JS, _boxes, _waiting_text, deck_grid_html  # noqa: E402
+from .render import (CSS, JS, PATCH_JS, _boxes, _waiting_text, deck_grid_html, deck_tree_html,  # noqa: E402
+                     overview_table_html, overview_table_without_counts, remaining_html)
 
 
 @_guarded
@@ -920,6 +1015,7 @@ def on_deck_browser_will_render_content(deck_browser, content) -> None:
     eng = _active()
     if eng is None:
         return
+    _deck_list_counts(content)
     grid = deck_grid_html(eng)
     if not grid:
         return
@@ -1074,6 +1170,103 @@ def _browse_batch(eng: BatchEngine, did: int, idx: int) -> None:
     aqt.dialogs.open("Browser", mw, search=(f"cid:{cids}",))
 
 
+# Day totals on the three screens
+##########################################################################
+# While batching is on, Anki's own New / Learn / Due show only what is visible
+# (Due = what is left of the live batch). The screens show instead what Anki
+# would show with batching OFF (counts.py, read-only), plus that batch as a
+# fourth number. Display only: nothing here writes, and any problem (an Anki
+# that counts differently, markup that is not as expected, an error) leaves the
+# screen exactly as Anki drew it and is logged once. Nothing of this shows
+# while batching is OFF, unavailable, paused for an update, or after an error.
+
+_display_problem: str | None = None  # set by setup(): what this Anki lacks for it
+_display_probe_problem: str | None = "not checked yet"  # set from the probe's verdict
+
+
+def _display_engine() -> BatchEngine | None:
+    """The engine if the four numbers are to be shown now, else None."""
+    if _display_problem or _display_probe_problem or STATIC_PROBLEM:
+        return None
+    eng = _active()
+    if eng is None or not eng.enabled:
+        return None
+    return eng
+
+
+def _day_numbers(eng: BatchEngine) -> dict | None:
+    """{did: (new, learn, due, batch)} for the current state, or None."""
+    numbers, problem = eng.day_counts(mw.col.sched.deck_due_tree())
+    if problem:
+        _log_once("display-model", f"day totals not shown: {problem}")
+        return None
+    return numbers
+
+
+def _deck_list_counts(content) -> None:
+    try:
+        eng = _display_engine()
+        if eng is None:
+            return
+        numbers = _day_numbers(eng)
+        if numbers is None:
+            return
+        tree = deck_tree_html(content.tree, numbers)
+        if tree is None:
+            _log_once("display-deck-markup", "deck list: table not as expected; Anki's numbers left as they are")
+            return
+        content.tree = tree
+    except Exception:
+        _log_once("display-deck-error", f"deck list: day totals not shown:\n{traceback.format_exc()}")
+
+
+@_serialised
+def on_overview_will_render_content(overview, content) -> None:
+    try:
+        eng = _display_engine()
+        if eng is None:
+            return
+        numbers = _day_numbers(eng)
+        did = mw.col.decks.get_current_id()
+        if numbers is None or did not in numbers:
+            return
+        content.table, kind = overview_table_html(content.table, *numbers[did])
+        if kind == "none" and not overview_table_without_counts(content.table):
+            _log_once("display-overview-markup", "overview: count table not as expected; left as it is")
+    except Exception:
+        _log_once("display-overview-error", f"overview: day totals not shown:\n{traceback.format_exc()}")
+
+
+@_serialised
+def _remaining(inner: Callable) -> Any:
+    """The reviewer's "new + learn + due" line (empty when the user turned the
+    counts off in Anki's preferences: then nothing is added either)."""
+    out = inner()
+    try:
+        if not out:
+            return out
+        eng = _display_engine()
+        if eng is None:
+            return out
+        numbers = _day_numbers(eng)
+        did = mw.col.decks.get_current_id()
+        if numbers is None or did not in numbers:
+            return out
+        new, learn, due, batch = numbers[did]
+        try:  # never more than Anki's own third number (what 1.2.0 showed)
+            batch = min(batch, int(mw.reviewer._v3.counts()[1][2]))
+        except Exception:
+            pass
+        four = remaining_html(out, new, learn, due, batch)
+        if four is None:
+            _log_once("display-reviewer-markup", "reviewer: count line not as expected; Anki's numbers left as they are")
+            return out
+        return four
+    except Exception:
+        _log_once("display-reviewer-error", f"reviewer: day totals not shown:\n{traceback.format_exc()}")
+        return out
+
+
 # Registration
 ##########################################################################
 
@@ -1123,6 +1316,14 @@ def setup() -> None:
         return
     for name, why in degraded.items():
         _log(f"degraded on this Anki: {name}: {why}")
+    global _display_problem
+    try:
+        display = compat.display_problems(mw)
+    except Exception as e:
+        display = [f"self-check failed: {e!r}"]
+    if display:
+        _display_problem = "; ".join(display)
+        _log(f"degraded on this Anki: day totals on the screens: {_display_problem}")
     try:
         _register_hooks()
     except Exception as e:
@@ -1164,6 +1365,7 @@ def _register_hooks() -> None:
         add("state_did_undo", on_state_did_undo)
         add("operation_did_execute", on_unbury_op_done)
         add("overview_will_render_bottom", on_overview_will_render_bottom)
+        add("overview_will_render_content", on_overview_will_render_content)
         add("reviewer_did_show_question", on_reviewer_did_show)
         add("reviewer_did_show_answer", on_reviewer_did_show)
         add("deck_browser_will_render_content", on_deck_browser_will_render_content)
@@ -1171,7 +1373,8 @@ def _register_hooks() -> None:
         add("webview_will_set_content", on_webview_will_set_content)
         add("webview_did_receive_js_message", on_js_message)
         # hook-independent second restore path before close / full-sync close / sync
-        wrapped = safety.install(lambda: engine, _log, lambda: _serial("safety net"))
+        wrapped = safety.install(lambda: engine, _log, lambda: _serial("safety net"),
+                                 before=lambda name: _handover(True), after=lambda name: _handover(False))
         _watch_disable()
         mw.addonManager.setConfigUpdatedAction(MODULE, on_config_updated)
     except Exception:

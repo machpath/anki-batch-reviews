@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any, Callable
 
 from anki.collection import Collection
 
 try:
-    from . import compat, recover
+    from . import compat, counts, recover
 except ImportError:  # imported as a top-level module (headless tests)
     import compat  # type: ignore[no-redef]
+    import counts  # type: ignore[no-redef]
     import recover  # type: ignore[no-redef]
 
 HIDDEN_QUEUE = -2  # QUEUE_TYPE_SIBLING_BURIED
@@ -90,6 +92,39 @@ def _check_state(state: dict) -> None:
     state["ui"].setdefault("minimized", False)
     state["ui"].setdefault("expanded", [])
     assert isinstance(state["ui"]["expanded"], list)
+
+
+def _int(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _clean_ledger(state: dict) -> int:
+    """Keep only well-formed record entries: "hidden" {card id: [queue, mod, usn]}
+    and "pulled" {card id: [due, ..., mod, usn]} (4 numbers), card ids as
+    positive whole numbers. Anything else (a damaged or hand-edited file) is
+    dropped, so one bad entry cannot stop every other card from coming back.
+    Returns how many entries were dropped. A ledger that is not a mapping at
+    all is left as it is (the state then counts as unreadable)."""
+    dropped = 0
+    for name, size in (("hidden", 3), ("pulled", 4)):
+        raw = state.get(name)
+        if not isinstance(raw, dict):
+            continue
+        clean: dict[str, list[int]] = {}
+        for key, val in raw.items():
+            try:
+                cid = int(str(key).strip())
+            except (TypeError, ValueError):
+                cid = 0
+            ok = cid > 0 and isinstance(val, list) and len(val) == size and all(_int(x) for x in val)
+            if name == "hidden" and ok:
+                ok = 0 <= val[0] <= 4  # (a queue a card can be given back)
+            if not ok or str(cid) in clean:
+                dropped += 1
+                continue
+            clean[str(cid)] = list(val)
+        state[name] = clean
+    return dropped
 
 
 def _migrate_v1(state: dict) -> dict:
@@ -166,6 +201,13 @@ class BatchEngine:
         self.redo_context = "card"
         self._info: dict | None = None  # deck names/kinds, see _deck_info()
         self._depth = 0
+        # Held from a hide's record check to the end of its UPDATE, and by the
+        # pruning of the record in hidden_now(): a restore on another thread
+        # (one that went ahead without the GUI's lock) can then never drop the
+        # entries of cards that are about to be hidden. Both hold it only for
+        # a few database statements, never for a file write, and take no other
+        # lock while holding it.
+        self._record_mutex = threading.RLock()
 
     # Persistence
     ##########################################################################
@@ -193,6 +235,11 @@ class BatchEngine:
             if loaded.get("version") != STATE_VERSION:
                 raise ValueError(f"state version {loaded.get('version')}")
             state.update(loaded)
+            dropped = _clean_ledger(state)
+            if dropped:
+                self.log(f"{dropped} damaged entr{'y' if dropped == 1 else 'ies'} in the record of hidden cards "
+                         f"left out; every other card is put back as usual")
+                self._set_notice(recover.LOST_MESSAGE)
             _check_state(state)
             return state
         except Exception as e:
@@ -355,25 +402,29 @@ class BatchEngine:
         today = self.col.sched.today
         ledger = self.state["hidden"]
         if ledger and self.state["day"] != today:
-            rows = self.col.db.all(
-                f"select id, mod, usn from cards where queue={HIDDEN_QUEUE} and id in {_ids(ledger)}"
-            )
-            groups: dict[int, list[int]] = {}
-            for c, mod, usn in rows:
-                if ledger[str(c)][1:] == [mod, usn]:
-                    groups.setdefault(ledger[str(c)][0], []).append(c)
-            self._set_queue(groups, f"queue={HIDDEN_QUEUE}")
-            n = sum(len(v) for v in groups.values())
-            self.log(f"day changed: restored {n} of {len(ledger)} entries from day {self.state['day']}")
-            self.state["hidden"] = ledger = {}
+            with self._record_mutex:
+                rows = self.col.db.all(
+                    f"select id, mod, usn from cards where queue={HIDDEN_QUEUE} and id in {_ids(ledger)}"
+                )
+                groups: dict[int, list[int]] = {}
+                for c, mod, usn in rows:
+                    entry = ledger.get(str(c))
+                    if entry is not None and entry[1:] == [mod, usn]:
+                        groups.setdefault(entry[0], []).append(c)
+                self._set_queue(groups, f"queue={HIDDEN_QUEUE}")
+                n = sum(len(v) for v in groups.values())
+                self.log(f"day changed: restored {n} of {len(ledger)} entries from day {self.state['day']}")
+                self.state["hidden"] = ledger = {}
             self.save()
         if not ledger:
             return set()
-        live = set(self.col.db.list(
-            f"select id from cards where queue={HIDDEN_QUEUE} and id in {_ids(ledger)}"
-        ))
-        for key in [k for k in ledger if int(k) not in live]:
-            del ledger[key]
+        with self._record_mutex:
+            live = set(self.col.db.list(
+                f"select id from cards where queue={HIDDEN_QUEUE} and id in {_ids(ledger)}"
+            ))
+            for key in list(ledger):  # (a copy: a restore on another thread may change it too)
+                if int(key) not in live:
+                    ledger.pop(key, None)
         return live
 
     def _pending(self, cids, hidden: set[int], dids: set[int] | None = None,
@@ -477,6 +528,14 @@ class BatchEngine:
             row["children"] = any(r["parent"] == row["did"] for r in rows)
         return rows
 
+    @_entry
+    def day_counts(self, tree: Any, now: int | None = None) -> tuple[dict | None, str | None]:
+        """The numbers the screens show while batching is on (counts.compute):
+        ({did: (new, learn, due, batch)}, None) or (None, why not). `tree` is
+        col.sched.deck_due_tree() in the current state. Read-only: nothing in
+        the state or the collection changes."""
+        return counts.compute(self, tree, now)
+
     # Hiding and restoring
     ##########################################################################
 
@@ -489,41 +548,74 @@ class BatchEngine:
         if not rows:
             return
         # write-ahead: record before touching the collection
-        by_queue: dict[int, list[int]] = {}
         for cid, queue, mod, usn in rows:
             self.state["hidden"][str(cid)] = [queue, mod, usn]
-            by_queue.setdefault(queue, []).append(cid)
         if not self.save():
             # the record could not be written (folder gone): hide nothing
             for cid, queue, mod, usn in rows:
                 self.state["hidden"].pop(str(cid), None)
             return
-        # one statement per original queue, guarded on it (the rows were read
-        # just above, in this same call: nothing else writes in between)
-        for queue, cids in by_queue.items():
-            for part in _chunks(sorted(cids), 20000):
-                self.col.db.execute(f"update cards set queue={HIDDEN_QUEUE} where queue={int(queue)} and id in {_ids(part)}")
-        self._commit()
+        # Only cards whose entry is still in the record that was just written: a
+        # restore on another thread that could not wait any longer for this call
+        # (gui LOCK_WAIT_SECONDS, e.g. the save above hung in the disk) may have
+        # dropped entries meanwhile, and its save then wrote a record without
+        # them. Those cards are not hidden, so none is ever hidden without a
+        # record on disk. From the check to the end of the update the record
+        # cannot be pruned (_record_mutex), so what is checked is what is hidden.
+        with self._record_mutex:
+            ledger = self.state["hidden"]
+            by_queue: dict[int, list[int]] = {}
+            for cid, queue, mod, usn in rows:
+                if ledger.get(str(cid)) == [queue, mod, usn]:
+                    by_queue.setdefault(queue, []).append(cid)
+            # one statement per original queue, guarded on it (the rows were read
+            # just above, in this same call: nothing else writes in between)
+            for queue, cids in by_queue.items():
+                for part in _chunks(sorted(cids), 20000):
+                    self.col.db.execute(f"update cards set queue={HIDDEN_QUEUE} where queue={int(queue)} and id in {_ids(part)}")
+            self._commit()
+        # Kept as a last line of defence (nothing should reach it now): record
+        # again what was hidden here if its entry went missing anyway (still in
+        # -2 with the mod/usn read above); the caller puts it back
+        # (gui._restore_again).
+        ledger = self.state["hidden"]
+        hidden_here = {c for cids in by_queue.values() for c in cids}
+        lost = {cid: (queue, mod, usn) for cid, queue, mod, usn in rows
+                if cid in hidden_here and str(cid) not in ledger}
+        if lost:
+            again = 0
+            for cid, mod, usn in self.col.db.all(
+                    f"select id, mod, usn from cards where queue={HIDDEN_QUEUE} and id in {_ids(lost)}"):
+                if (mod, usn) == lost[cid][1:]:
+                    ledger[str(cid)] = list(lost[cid])
+                    again += 1
+            if again:
+                self.log(f"{again} card(s) hidden while another thread dropped them from the record: recorded again")
+                self.save()
 
     def _unhide(self, cids: set[int]) -> None:
         if not cids:
             return
-        ledger = self.state["hidden"]
-        groups: dict[int, list[int]] = {}
-        for cid, ctype, due, mod, usn in self.col.db.all(
-            f"select id, type, due, mod, usn from cards where queue={HIDDEN_QUEUE} and id in {_ids(cids)}"
-        ):
-            orig_queue, orig_mod, orig_usn = ledger[str(cid)]
-            if (mod, usn) == (orig_mod, orig_usn):
-                queue = orig_queue
-            else:
-                # changed while hidden (flag, reschedule, other add-on): derive the
-                # queue like rslib Card::restore_queue_from_type (used by unbury)
-                queue = {0: 0, 2: 2}.get(ctype, 1 if due > 1_000_000_000 else 3)
-            groups.setdefault(queue, []).append(cid)
-        self._set_queue(groups, f"queue={HIDDEN_QUEUE}")
-        for cid in cids:
-            ledger.pop(str(cid), None)
+        with self._record_mutex:  # (see __init__: no hide checks its record meanwhile)
+            ledger = self.state["hidden"]
+            groups: dict[int, list[int]] = {}
+            for cid, ctype, due, mod, usn in self.col.db.all(
+                f"select id, type, due, mod, usn from cards where queue={HIDDEN_QUEUE} and id in {_ids(cids)}"
+            ):
+                entry = ledger.get(str(cid))
+                if entry is None:  # (just put back by a restore on another thread)
+                    continue
+                orig_queue, orig_mod, orig_usn = entry
+                if (mod, usn) == (orig_mod, orig_usn):
+                    queue = orig_queue
+                else:
+                    # changed while hidden (flag, reschedule, other add-on): derive the
+                    # queue like rslib Card::restore_queue_from_type (used by unbury)
+                    queue = {0: 0, 2: 2}.get(ctype, 1 if due > 1_000_000_000 else 3)
+                groups.setdefault(queue, []).append(cid)
+            self._set_queue(groups, f"queue={HIDDEN_QUEUE}")
+            for cid in cids:
+                ledger.pop(str(cid), None)
         self.save()
 
     def _unpull(self) -> None:
@@ -893,13 +985,15 @@ class BatchEngine:
         self.ensure()
 
     @_entry
-    def disable_after_error(self) -> None:
-        """Fail open: put everything back and switch batching off."""
+    def disable_after_error(self) -> bool:
+        """Fail open: put everything back and switch batching off. True only if
+        the restore went through and nothing is left in the record."""
         self.state["enabled"] = False
         try:
             self.restore_all()
         finally:
             self.save()
+        return not (self.state["hidden"] or self.state["pulled"])
 
     def _clear_tree_pause(self, top: int) -> None:
         for n in self.nodes_of(top):

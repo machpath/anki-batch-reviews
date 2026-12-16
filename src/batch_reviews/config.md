@@ -10,6 +10,14 @@ show its subdecks; click a box to make that batch the current one; click the cur
 box to see its cards in the Browser. Opening a deck to study gives that deck's own
 batch.
 
+**Numbers on the screens:** while batching is ON, the deck list has four columns.
+**Learn** and **Due** show the day's totals, the same numbers Anki would show with
+batching OFF (Due counts down as you review). **New** is Anki's own number, as
+always. **Batch** shows what is left of the current batch (in purple). The deck's
+study screen shows Learning and Review for the whole day, with a Batch line under
+Review; its New line is Anki's own. The bar above Show Answer shows New + Learn +
+Due + Batch. With batching OFF the screens look exactly as without the add-on.
+
 **Settings** (Tools > Add-ons > Batch Reviews > Config):
 
 - **batch_size** (default `25`): how many review cards go into each batch. Batches
@@ -31,8 +39,8 @@ Anki's earlier undo history (for example a filtered deck's Empty, or an edit) is
 cleared whenever the add-on changes which cards are hidden: a new batch, clicking a
 box, opening another deck in the same tree, or a sync.
 
-Cards in filtered decks are left alone. A filtered deck inside a batched deck shows
-its own cards as usual, so that deck's Due count can be larger than its batch.
+Cards in filtered decks are left alone and never part of a batch. A filtered deck
+inside a batched deck shows its own cards as usual.
 
 Needs Anki 25.07 or newer with the v3 scheduler.
 

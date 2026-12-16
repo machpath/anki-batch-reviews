@@ -23,7 +23,7 @@ except ImportError:  # top-level import (headless tests)
     from engine import HIDDEN_QUEUE, BatchEngine  # type: ignore[no-redef]
 
 MOD, USN = 1700000000, 3
-PROBE_VERSION = 3  # bump when the probe checks more: cached verdicts are redone
+PROBE_VERSION = 4  # bump when the probe checks more: cached verdicts are redone
 
 
 def _open(path: str) -> Any:
@@ -154,6 +154,87 @@ def _probe_redo(tmp: str) -> dict:
     return out
 
 
+def _probe_counts(tmp: str) -> dict:
+    """Are the day totals the screens show while batching is on (counts.py)
+    exactly what Anki's own deck list shows once every hidden card is back?
+    A small tree with limits on two levels, a parent limit that holds back new
+    cards, a redo hidden with its batch, for both "New cards ignore review
+    limit" / "Limits start from top" settings. Also: the computation writes
+    nothing. Returns {"counts_ok", "counts_problem"}; not a hard failure (only
+    those numbers depend on it)."""
+    from anki.scheduler.v3 import CardAnswer
+
+    out: dict = {"counts_ok": False, "counts_problem": None}
+    for n, flags in enumerate(((False, False), (True, True))):
+        col = _open(os.path.join(tmp, f"counts{n}.anki2"))
+        try:
+            col.set_config("newCardsIgnoreReviewLimit", flags[0])
+            col.set_config("applyAllParentLimits", flags[1])
+            model = col.models.by_name("Basic")
+            top, sub, other = (col.decks.id(x) for x in ("ProbeCounts", "ProbeCounts::A", "ProbeCounts::B"))
+            for d, reviews, new in ((top, 2, 0), (sub, 6, 3), (other, 4, 2)):
+                for i in range(reviews + new):
+                    note = col.new_note(model)
+                    note["Front"] = f"c{d}{i}"
+                    col.add_note(note, d)
+                    if i < reviews:
+                        col.db.execute("update cards set type=2, queue=2, ivl=10, due=?, factor=2500 where id=?",
+                                       col.sched.today, note.cards()[0].id)
+            conf_id = col.decks.add_config_returning_id("probe-limits")
+            conf = col.decks.get_config(conf_id)
+            conf["rev"]["perDay"], conf["new"]["perDay"] = 10, 4
+            conf["lapse"]["delays"] = [10.0]
+            conf["newMix"] = 1  # new cards after the reviews: the first card is a review
+            col.decks.update_config(conf)
+            deck = col.decks.get(top)
+            deck["conf"] = conf_id
+            col.decks.save(deck)
+            deck = col.decks.get(sub)
+            deck["reviewLimit"] = 5
+            col.decks.save(deck)
+            if hasattr(col.db, "modified_in_python"):
+                col.save()
+            eng = BatchEngine(col, os.path.join(tmp, f"counts{n}.json"), 3)
+            eng.set_enabled(True)
+            col.decks.select(top)
+            _answer_with(col, CardAnswer.AGAIN)  # a redo in batch 1...
+            eng.after_answer(0, top)
+            eng.select_batch(top, len(eng.decks[str(top)]["batches"]) - 1)  # ...hidden with it
+            if not any(col.db.scalar("select queue from cards where id=?", int(c)) == HIDDEN_QUEUE and v[0] == 1
+                       for c, v in eng.state["hidden"].items()):
+                out["counts_problem"] = "could not set up a hidden redo"
+                return out
+            before = (col.db.all("select * from cards order by id"), col.mod, col.db.all("select * from decks"))
+            tree = col.sched.deck_due_tree()
+            now = {d: col.decks.find_deck_in_tree(tree, d).review_count for d in (top, sub, other)}
+            shown, problem = eng.day_counts(tree)
+            if problem:
+                out["counts_problem"] = problem
+                return out
+            if before != (col.db.all("select * from cards order by id"), col.mod, col.db.all("select * from decks")):
+                out["counts_problem"] = "working out the totals changed the collection"
+                return out
+            tree_new = {d: col.decks.find_deck_in_tree(tree, d).new_count for d in now}
+            if any(shown[d][0] != tree_new[d] for d in now):
+                out["counts_problem"] = "New differs from Anki's own"
+                return out
+            if any(shown[d][3] != now[d] for d in now):
+                out["counts_problem"] = f"Batch differs from Anki's own Due ({[shown[d][3] for d in now]} vs {list(now.values())})"
+                return out
+            eng.set_enabled(False)  # Anki's own numbers with everything back
+            tree = col.sched.deck_due_tree()
+            for d in (top, sub, other):
+                node = col.decks.find_deck_in_tree(tree, d)
+                if shown[d][1:3] != (node.learn_count, node.review_count):
+                    out["counts_problem"] = (f"day totals differ from Anki's own (settings {flags}: "
+                                             f"{shown[d][1:3]} vs {(node.learn_count, node.review_count)})")
+                    return out
+        finally:
+            col.close()
+    out["counts_ok"] = True
+    return out
+
+
 def _answer_with(col: Any, rating: Any) -> int:
     from anki.cards import Card
 
@@ -276,7 +357,16 @@ def run_probe() -> dict:
             problems.append("the day-rollover unbury did not release hidden cards unmodified")
         col.close()
         col = None
-        result.update(_probe_redo(tmp))  # not a hard failure: only the early redo depends on it
+        # not hard failures: only the early redo / the day totals on the screens
+        # depend on these, so an error in them switches only that off
+        try:
+            result.update(_probe_redo(tmp))
+        except Exception as e:
+            result.update(redo_ok=False, redo_ok_fsrs=False, redo_problem=f"redo self-test failed: {e!r}")
+        try:
+            result.update(_probe_counts(tmp))
+        except Exception as e:
+            result.update(counts_ok=False, counts_problem=f"day totals self-test failed: {e!r}")
     except Exception as e:
         problems.append(f"probe failed: {e!r}")
     finally:

@@ -344,6 +344,32 @@ def gui_problems(mw: Any) -> tuple[list[str], dict[str, str]]:
     return problems, degraded
 
 
+def display_problems(mw: Any) -> list[str]:
+    """What the day totals on the three screens need from this Anki (counts.py,
+    render.py, the reviewer's count line). A problem here only switches those
+    numbers off (the screens keep Anki's own); batching itself is not affected.
+    The markup itself is checked each time it is rewritten, and the limit rules
+    by the probe and on every computation."""
+    out = []
+    try:
+        from anki import decks_pb2
+
+        try:
+            from .counts import TREE_FIELDS
+        except ImportError:  # (headless tests)
+            from counts import TREE_FIELDS  # type: ignore[no-redef]
+        node_fields = _fields(decks_pb2.DeckTreeNode)
+        out += [f"DeckTreeNode.{f} missing" for f in TREE_FIELDS if f not in node_fields]
+    except Exception as e:
+        out.append(f"deck tree check failed: {e!r}")
+    try:
+        if params(getattr(mw.reviewer, "_remaining", None)) != []:
+            out.append("Reviewer._remaining missing or changed")
+    except Exception as e:
+        out.append(f"reviewer check failed: {e!r}")
+    return out
+
+
 def engine_problems() -> list[str]:
     """Protobuf/backend shapes the engine needs."""
     out = []

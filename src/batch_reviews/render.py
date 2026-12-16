@@ -150,3 +150,163 @@ def deck_grid_html(eng: BatchEngine) -> str:
     )
 
 
+
+
+# The day's totals while batching is on (deck list, overview, reviewer bar)
+##########################################################################
+# Each function rewrites Anki's (or the other add-on's) own markup only if it is
+# exactly what is expected; otherwise it returns None and the caller leaves the
+# screen as it is (or, on the overview, adds a separate line).
+
+import re  # noqa: E402
+
+BATCH_COLOUR = "#9D00FF"
+
+_DECK_ROW = re.compile(r"<tr class='deck[^']*' id='(\d+)'")
+_DECK_COUNTS = re.compile(
+    r'(<td align=end><span class="(?:new-count|zero-count)">\d+</span></td>)'
+    r'<td align=end><span class="(?:learn-count|zero-count)">\d+</span></td>'
+    r'<td align=end><span class="(?:review-count|zero-count)">\d+</span></td>'
+    r"(?=<td align=center class=opts>)")
+_DECK_HEAD = "<th class=optscol></th>"
+
+
+def _count_span(n: int, klass: str) -> str:
+    # as Anki's deck list: a zero is drawn in the gray "zero-count" style
+    return f'<span class="{klass if n else "zero-count"}">{int(n)}</span>'
+
+
+def batch_span(n: int, zero_gray: bool = True) -> str:
+    if n or not zero_gray:
+        return f'<span class="brb-batch-count" style="color:{BATCH_COLOUR}">{int(n)}</span>'
+    return f'<span class="zero-count brb-batch-count">{int(n)}</span>'
+
+
+def deck_tree_html(tree: str, numbers: dict) -> str | None:
+    """Anki's deck-list table with Learn / Due replaced by `numbers`
+    ({did: (new, learn, due, batch)}; New is left as Anki drew it) and a Batch
+    column added after Due.
+    None if the markup is not exactly Anki's (nothing is changed then)."""
+    if tree.count(_DECK_HEAD) != 1 or "brb-batch-count" in tree:
+        return None
+    starts = [(m.start(), int(m.group(1))) for m in _DECK_ROW.finditer(tree)]
+    if not starts or _DECK_HEAD not in tree[: starts[0][0]]:
+        return None  # (the heading must be above the rows: all or nothing)
+    out = [tree[: starts[0][0]].replace(
+        _DECK_HEAD, f'<th class=count>Batch</th>\n{_DECK_HEAD}')]
+    for i, (start, did) in enumerate(starts):
+        row = tree[start: starts[i + 1][0] if i + 1 < len(starts) else len(tree)]
+        found = list(_DECK_COUNTS.finditer(row))
+        if len(found) != 1 or did not in numbers:
+            return None
+        new, learn, due, batch = numbers[did]
+        m = found[0]
+        cells = m.group(1) + "".join(f"<td align=end>{s}</td>" for s in (
+            _count_span(learn, "learn-count"), _count_span(due, "review-count"), batch_span(batch)))
+        out.append(row[: m.start()] + cells + row[m.end():])
+    return "".join(out)
+
+
+_ANKI_ROW = r"(<span class={k}>)(\d+)(</span>\s*<span class=bury-count title=\"[^\"]*\">)([^<]*)(</span>)"
+_MOS_ROW = (r'(<td class="col2 {k}">)(\d+)(</td>\s*<td class="col3 percent">)([^<]*)'
+            r'(</td>\s*<td class="col4 percent">)([^<]*)(</td>\s*</tr>)')
+
+
+def _one(pattern: str, text: str) -> re.Match | None:
+    found = list(re.finditer(pattern, text))
+    return found[0] if len(found) == 1 else None
+
+
+def _percent(value: int, whole: int) -> str:
+    return f"{(value / whole if whole else 0.0):.0%}"  # (the other add-on's own format)
+
+
+def overview_table_html(table: str, new: int, learn: int, due: int, batch: int) -> tuple[str, str]:
+    """(table, kind): the overview's count table with Learning / Review replaced
+    and a Batch line under Review (New, and every label, as they were drawn). kind "anki" (Anki's own table),
+    "mos" (the More Overview Stats table) or "none" (not recognised: left
+    exactly as it is)."""
+    if "brb-batch-row" in table:
+        return table, "done"  # (already rewritten)
+    mos = [_one(_MOS_ROW.format(k=k), table) for k in ("learning", "review")]
+    total = _one(r'<td class="col2 total">(\d+)</td>', table)
+    suspended = _one(r'<td class="col2 suspended">(\d+)</td>', table)
+    if all(mos) and total and suspended:
+        whole, active = int(total.group(1)), int(total.group(1)) - int(suspended.group(1))
+        out = table
+        for k, value in (("review", due), ("learning", learn)):  # (last first: offsets stay valid)
+            m = _one(_MOS_ROW.format(k=k), out)
+            if m is None:
+                break
+            row = (m.group(1) + str(int(value)) + m.group(3) + _percent(value, whole) + m.group(5)
+                   + _percent(value, active) + m.group(7))
+            if k == "review":
+                row += (f'\n        <tr class="brb-batch-row">\n'
+                        f'            <td class="col1">Batch:</td>\n'
+                        f'            <td class="col2" style="font-weight:bold;color:{BATCH_COLOUR}">'
+                        f'<span class="brb-batch-count">{int(batch)}</span></td>\n'
+                        f'            <td class="col3 percent">{_percent(batch, whole)}</td>\n'
+                        f'            <td class="col4 percent">{_percent(batch, active)}</td>\n'
+                        f'        </tr>')
+            out = out[: m.start()] + row + out[m.end():]
+        else:
+            return out, "mos"
+    anki = [_one(_ANKI_ROW.format(k=k), table) for k in ("learn-count", "review-count")]
+    if all(anki):
+        out = table
+        for k, value in (("review-count", due), ("learn-count", learn)):
+            m = _one(_ANKI_ROW.format(k=k), out)
+            if m is None:
+                break
+            # (Anki's gray "+N" compares the deck list with the study queue; the
+            # number shown here is already the deck list's, so it is left empty)
+            row = m.group(1) + str(int(value)) + m.group(3) + m.group(5)
+            if k == "review-count":
+                end = out.find("</tr>", m.end())
+                if end < 0:
+                    break
+                end += len("</tr>")
+                row += out[m.end(): end] + (
+                    f'\n<tr class="brb-batch-row">\n    <td>Batch:</td>\n    <td>\n'
+                    f'        <b>\n            {batch_span(batch, zero_gray=False)}\n'
+                    f'            <span class=bury-count></span>\n        </b>\n    </td>\n</tr>')
+                out = out[: m.start()] + row + out[end:]
+            else:
+                out = out[: m.start()] + row + out[m.end():]
+        else:
+            return out, "anki"
+    return table, "none"
+
+
+def overview_table_without_counts(table: str) -> bool:
+    """A table that has no count rows to rewrite, and is not a markup problem:
+    the More Overview Stats "No cards found." text or its finished-deck table."""
+    return "No cards found." in table or ('class="col2 total"' in table and 'class="col2 review"' not in table)
+
+
+_REMAINING = re.compile(
+    r"<span class=new-count>(<u>)?(\d+)(?:</u>)?</span> \+\s*"
+    r"<span class=learn-count>(<u>)?(\d+)(?:</u>)?</span> \+\s*"
+    r"<span class=review-count>(<u>)?(\d+)(?:</u>)?</span>")
+
+
+def remaining_html(text: str, new: int, learn: int, due: int, batch: int) -> str | None:
+    """The reviewer's "new + learn + due" line as four numbers, Batch last
+    (New as Anki drew it; Learn/Due replaced); the underline (the current card's
+    kind) stays where Anki put it, and Batch is underlined too when Due is (the
+    current card is a review). None if the markup is not exactly Anki's."""
+    if "brb-batch-count" in text:
+        return text  # (already four numbers: a second wrapper around the same line)
+    found = list(_REMAINING.finditer(text))
+    if len(found) != 1:
+        return None
+    m = found[0]
+    u = lambda opened, n: f"<u>{int(n)}</u>" if opened else str(int(n))  # noqa: E731
+    # (Anki's own <u> inside the coloured span: the line takes the number's colour)
+    batch_number = (f'<span class="brb-batch-count" style="color:{BATCH_COLOUR}">'
+                    f"{u(m.group(5), batch)}</span>")
+    four = (f"<span class=new-count>{u(m.group(1), m.group(2))}</span> +\n"
+            f"<span class=learn-count>{u(m.group(3), learn)}</span> +\n"
+            f"<span class=review-count>{u(m.group(5), due)}</span> +\n"
+            f"{batch_number}")
+    return text[: m.start()] + four + text[m.end():]

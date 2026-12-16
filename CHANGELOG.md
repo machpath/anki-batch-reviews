@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.1
+
+- The deck list now shows how many reviews you have left today. While batching is
+  on, the **Learn** and **Due** columns show the day's totals, the same numbers Anki
+  shows with batching off, and a new **Batch** column shows what is left of the
+  current batch (the numbers in purple). Due counts down as you review. **New**
+  is Anki's own number.
+- The deck's study screen shows Learning and Review for the whole day, with a
+  Batch line under Review. This also works inside the table of the "More Overview
+  Stats" add-on.
+- The bar above Show Answer shows four numbers: New + Learn + Due + Batch. If you
+  turned off "Show remaining card count" in Anki's preferences, no numbers are shown.
+- When the card being answered is a review, Batch is underlined together with Due.
+- With batching off, everything looks exactly as in Anki without the add-on.
+- Fixed: in a rare case where the add-on's own work stalled while an update or sync
+  was starting, some cards could stay hidden until the next day.
+- Fixed: closing or syncing an unrelated collection no longer waits for the add-on.
+- Fixed: one damaged entry in the add-on's record of hidden cards no longer stops
+  every other card from coming back, and the add-on no longer says that every card
+  is back when it could not put them all back.
+
 ## 1.2.0
 
 - Now also works on Anki 25.07 and 25.09. Requires Anki 25.07 or newer with the v3 scheduler.
