@@ -15,7 +15,8 @@ An Anki add-on that shows the day's due reviews in fixed-size batches (25 cards 
   - a ring marks each deck's current batch (a dotted ring if that deck is not the one being studied in its tree right now)
 - Every deck has its own batches, at every level. Opening a deck to study gives that deck's own batches.
 - The deck list gets a fourth column, **Batch**: what is left of the current batch (the purple numbers). **Learn** and **Due** keep showing the whole day, the same numbers Anki shows with batching off, and count down as you review. **New** is Anki's own number.
-- The deck's study screen has a **Batch** line under the review count, and the bar above Show Answer reads New + Learn + Due + Batch. When the card you are answering is a review, Batch is underlined together with Due.
+- The deck's study screen has a **Batch** line under the review count, and the bar above Show Answer reads New + Learn + Due, with what is left of the current batch in parentheses, for example 6 + 5 + 75 (15). When the card you are answering is a review, Batch is underlined together with Due.
+- A small eye to the left of those numbers hides the day's total, so the bar reads New + Learn + Batch. Click it again to bring the total back; the choice is remembered.
 - With batching OFF, every screen looks exactly as it does without the add-on.
 - An optional pause screen between batches: "Batch is done. Press Space or Enter to move to the next batch."
 - A batch counts as finished only when its relearning cards (cards you pressed Again on) are done for the day too.
@@ -45,27 +46,31 @@ On the deck list:
 
 In the reviewer's bottom bar, clicking another box switches to that batch at once.
 
-![The review screen: the deck's batches and the numbers 6 + 5 + 75 + 15 (New + Learn + Due + Batch) above Show Answer](screenshots/02-review.png)
+![The review screen: the deck's batches and the numbers 6 + 5 + 75 (15) above Show Answer, with a small eye to their left](screenshots/02-review.png)
 
-![The pause screen between two batches](screenshots/03-pause.png)
+Click the eye to hide the day's total:
+
+![The review screen with the total hidden: 6 + 5 + 15 and a crossed-out eye](screenshots/03-review-total-hidden.png)
+
+![The pause screen between two batches](screenshots/04-pause.png)
 
 The deck's study screen shows the day's total under To Review and what is left of the current batch under Batch:
 
-![The study screen for Spanish: New 6, Learning 5, To Review 75, Batch 15](screenshots/04-study-screen.png)
+![The study screen for Spanish: New 6, Learning 5, To Review 75, Batch 15](screenshots/05-study-screen.png)
 
 If you also use the More Overview Stats add-on, the Batch line appears in its table, right under Review:
 
-![The study screen with More Overview Stats: a Batch row under Review](screenshots/05-study-screen-more-overview-stats.png)
+![The study screen with More Overview Stats: a Batch row under Review](screenshots/06-study-screen-more-overview-stats.png)
 
 With batching turned off, the Batch column and the boxes go away, and New, Learn and Due stay exactly as they were:
 
-![The deck list with Batch OFF: plain Anki, three columns](screenshots/06-deck-list-batch-off.png)
+![The deck list with Batch OFF: plain Anki, three columns](screenshots/07-deck-list-batch-off.png)
 
 In Anki's dark theme:
 
-![The deck list in the dark theme](screenshots/07-deck-list-dark.png)
+![The deck list in the dark theme](screenshots/08-deck-list-dark.png)
 
-![The review screen in the dark theme](screenshots/08-review-dark.png)
+![The review screen in the dark theme](screenshots/09-review-dark.png)
 
 ## Settings
 

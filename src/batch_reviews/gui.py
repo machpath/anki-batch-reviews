@@ -1006,8 +1006,8 @@ def on_top_toolbar_did_init_links(links: list[str], toolbar) -> None:
 # Grids
 ##########################################################################
 
-from .render import (CSS, JS, PATCH_JS, _boxes, _waiting_text, deck_grid_html, deck_tree_html,  # noqa: E402
-                     overview_table_html, overview_table_without_counts, remaining_html)
+from .render import (CSS, EYE_HEAD, JS, PATCH_JS, _boxes, _waiting_text, deck_grid_html,  # noqa: E402
+                     deck_tree_html, overview_table_html, overview_table_without_counts, remaining_html)
 
 
 @_guarded
@@ -1041,6 +1041,7 @@ def reviewer_grid_html(eng: BatchEngine) -> str:
 def on_webview_will_set_content(web_content, context) -> None:
     if not isinstance(context, ReviewerBottomBar):
         return
+    web_content.head += EYE_HEAD  # (adds nothing visible unless the count line is ours)
     eng = _active()
     inner = reviewer_grid_html(eng) if eng else ""
     if "<center id=outer>" not in web_content.body:  # markup anchor gone: no grid
@@ -1088,6 +1089,8 @@ def _handle_cmd(cmd: str) -> None:
         eng.toggle_expanded(int(parts[1]))
     elif parts[0] == "next":  # pause screen: Enter / button / click
         _move_on_from_pause()
+    elif parts[0] == "eye":  # reviewer bar: show / hide the day's Due total
+        _toggle_total()
     elif parts[0] == "reload":  # in-place update not possible: plain refresh
         mw.deckBrowser.refresh()
     elif parts[0] == "dbl":  # double-click: make sure it is current, then browse
@@ -1257,7 +1260,7 @@ def _remaining(inner: Callable) -> Any:
             batch = min(batch, int(mw.reviewer._v3.counts()[1][2]))
         except Exception:
             pass
-        four = remaining_html(out, new, learn, due, batch)
+        four = remaining_html(out, new, learn, due, batch, hide_total=_total_hidden(eng))
         if four is None:
             _log_once("display-reviewer-markup", "reviewer: count line not as expected; Anki's numbers left as they are")
             return out
@@ -1265,6 +1268,47 @@ def _remaining(inner: Callable) -> Any:
     except Exception:
         _log_once("display-reviewer-error", f"reviewer: day totals not shown:\n{traceback.format_exc()}")
         return out
+
+
+def _total_hidden(eng: BatchEngine) -> bool:
+    """The eye's choice (the profile's state, next to the deck-list grid's
+    settings; never in the collection). Anything unreadable: total shown."""
+    try:
+        return eng.state["ui"].get("hide_total") is True
+    except Exception:
+        return False
+
+
+def _toggle_total() -> None:
+    """The eye in the reviewer bar was clicked: switch, remember the choice,
+    redraw the count line in place (same card, same queue, timer and undo
+    untouched) and give the keyboard back to the card. If the choice cannot be
+    saved, the total is shown. Never raises: a problem here only logs once."""
+    try:
+        eng = _display_engine()
+        if eng is None:
+            return
+        ui = eng.state["ui"]
+        if _total_hidden(eng):
+            ui.pop("hide_total", None)
+        else:
+            ui["hide_total"] = True
+        try:
+            if not eng.save():
+                raise OSError("the add-on's folder is missing")
+        except Exception:
+            ui.pop("hide_total", None)
+            _log_once("eye-save", f"reviewer bar: the total-reviews choice could not be saved; "
+                                  f"the total is shown:\n{traceback.format_exc()}")
+        r = mw.reviewer
+        if mw.state == "review" and r.state == "question" and r.card is not None and not _paused_view:
+            line = r._remaining()
+            r.bottom.web.eval("(function(){var s=document.querySelector('#ansbut .stattxt');"
+                              f"if(s)s.innerHTML={json.dumps(line)};}})();")
+        if mw.state == "review":
+            mw.web.setFocus()  # (as Anki does after its own bottom-bar buttons)
+    except Exception:
+        _log_once("eye-error", f"reviewer bar: the eye did not work:\n{traceback.format_exc()}")
 
 
 # Registration

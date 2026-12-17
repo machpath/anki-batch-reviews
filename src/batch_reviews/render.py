@@ -4,6 +4,7 @@ deck-list render can be timed headless (tests/perf_targets.py)."""
 from __future__ import annotations
 
 import html
+import json
 
 try:
     from .engine import COMPLETE, BatchEngine
@@ -290,23 +291,96 @@ _REMAINING = re.compile(
     r"<span class=review-count>(<u>)?(\d+)(?:</u>)?</span>")
 
 
-def remaining_html(text: str, new: int, learn: int, due: int, batch: int) -> str | None:
-    """The reviewer's "new + learn + due" line as four numbers, Batch last
-    (New as Anki drew it; Learn/Due replaced); the underline (the current card's
-    kind) stays where Anki put it, and Batch is underlined too when Due is (the
-    current card is a review). None if the markup is not exactly Anki's."""
+def remaining_html(text: str, new: int, learn: int, due: int, batch: int,
+                   hide_total: bool = False) -> str | None:
+    """The reviewer's "new + learn + due" line with the Batch number: "New +
+    Learn + Due (Batch)", or with hide_total "New + Learn + Batch" (Batch in
+    Due's place). New as Anki drew it; Learn/Due replaced. The underline (the
+    current card's kind) stays where Anki put it, and Batch is underlined too
+    when Due is (the current card is a review). The Batch number carries
+    data-brb-total, which the eye button (EYE_HEAD) reads. None if the markup
+    is not exactly Anki's."""
     if "brb-batch-count" in text:
-        return text  # (already four numbers: a second wrapper around the same line)
+        return text  # (already rewritten: a second wrapper around the same line)
     found = list(_REMAINING.finditer(text))
     if len(found) != 1:
         return None
     m = found[0]
     u = lambda opened, n: f"<u>{int(n)}</u>" if opened else str(int(n))  # noqa: E731
     # (Anki's own <u> inside the coloured span: the line takes the number's colour)
-    batch_number = (f'<span class="brb-batch-count" style="color:{BATCH_COLOUR}">'
-                    f"{u(m.group(5), batch)}</span>")
-    four = (f"<span class=new-count>{u(m.group(1), m.group(2))}</span> +\n"
-            f"<span class=learn-count>{u(m.group(3), learn)}</span> +\n"
-            f"<span class=review-count>{u(m.group(5), due)}</span> +\n"
-            f"{batch_number}")
-    return text[: m.start()] + four + text[m.end():]
+    batch_number = (f'<span class="brb-batch-count" data-brb-total="{"hidden" if hide_total else "shown"}" '
+                    f'style="color:{BATCH_COLOUR}">{u(m.group(5), batch)}</span>')
+    line = (f"<span class=new-count>{u(m.group(1), m.group(2))}</span> +\n"
+            f"<span class=learn-count>{u(m.group(3), learn)}</span> +\n")
+    if hide_total:
+        line += batch_number
+    else:
+        line += f"<span class=review-count>{u(m.group(5), due)}</span> ({batch_number})"
+    return text[: m.start()] + line + text[m.end():]
+
+
+# The eye button left of the reviewer's count line: shows / hides the day's Due
+# total. Anki puts the line inside its Show Answer button, so the eye is not
+# written into the line (a button inside a button would end Anki's button):
+# it is added next to that button, in the same cell, and placed level with the
+# line whenever the bar's middle part changes. It appears only beside a line
+# this add-on rewrote (data-brb-total), never on the answer side or the pause
+# screen. A mouse press does not move the focus to it; the click asks Python
+# to switch, which redraws the line and gives the focus back to the card.
+_EYE_OPEN = ('<svg viewBox="0 0 24 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" '
+             'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+             '<path d="M1.5 8C4.2 3.6 7.8 1.5 12 1.5S19.8 3.6 22.5 8C19.8 12.4 16.2 14.5 12 14.5S4.2 12.4 1.5 8Z"/>'
+             '<circle cx="12" cy="8" r="2.8"/></svg>')
+_EYE_SHUT = _EYE_OPEN.replace("</svg>", '<path d="M3.5 1 20.5 15"/></svg>')
+EYE_TITLES = {"shown": "Hide total reviews", "hidden": "Show total reviews"}
+
+EYE_HEAD = """
+<style>
+#brb-eye{all:unset;position:absolute;box-sizing:content-box;display:inline-flex;align-items:center;
+  justify-content:center;padding:2px;margin:0;min-width:0;border-radius:3px;cursor:pointer;
+  color:var(--fg-subtle,#808080);font-size:small;line-height:0;opacity:.85}
+#brb-eye:hover{opacity:1}
+#brb-eye:focus-visible{outline:1px solid var(--border-focus,#3b82f6)}
+#brb-eye svg{display:block;width:1.15em;height:.77em}
+</style>
+<script>
+(function(){
+if (window.brbEye) return;
+var EYE = {shown: [%(shown_title)s, %(open)s], hidden: [%(hidden_title)s, %(shut)s]};
+function place(){
+  var line = document.querySelector('#ansbut .stattxt');
+  var mark = line && line.querySelector('.brb-batch-count[data-brb-total]');
+  var b = document.getElementById('brb-eye');
+  if (!mark) { if (b) b.remove(); return; }
+  var cell = document.getElementById('ansbut').parentNode;
+  if (!b || b.parentNode !== cell) {
+    if (b) b.remove();
+    b = document.createElement('button');
+    b.id = 'brb-eye'; b.type = 'button';
+    b.addEventListener('mousedown', function(e){ e.preventDefault(); });
+    b.addEventListener('click', function(e){
+      e.preventDefault(); e.stopPropagation(); b.blur(); pycmd('batchrev:eye'); });
+    cell.appendChild(b);
+  }
+  var state = mark.getAttribute('data-brb-total') === 'hidden' ? 'hidden' : 'shown';
+  if (b.getAttribute('data-state') !== state) {
+    b.setAttribute('data-state', state);
+    b.title = EYE[state][0]; b.setAttribute('aria-label', EYE[state][0]);
+    b.innerHTML = EYE[state][1];
+  }
+  var c = cell.getBoundingClientRect(), l = line.getBoundingClientRect(), e = b.getBoundingClientRect();
+  b.style.right = (c.left + cell.clientLeft + cell.clientWidth - l.left + 3) + 'px';
+  b.style.top = (l.top - c.top - cell.clientTop + (l.height - e.height) / 2) + 'px';
+}
+window.brbEye = place;
+function start(){
+  new MutationObserver(place).observe(document.getElementById('middle') || document.body,
+                                      {childList: true, subtree: true, characterData: true});
+  window.addEventListener('resize', place);
+  place();
+}
+if (document.body) start(); else document.addEventListener('DOMContentLoaded', start);
+})();
+</script>
+""" % {"shown_title": json.dumps(EYE_TITLES["shown"]), "hidden_title": json.dumps(EYE_TITLES["hidden"]),
+       "open": json.dumps(_EYE_OPEN), "shut": json.dumps(_EYE_SHUT)}

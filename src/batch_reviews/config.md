@@ -16,7 +16,10 @@ batching OFF (Due counts down as you review). **New** is Anki's own number, as
 always. **Batch** shows what is left of the current batch (in purple). The deck's
 study screen shows Learning and Review for the whole day, with a Batch line under
 Review; its New line is Anki's own. The bar above Show Answer shows New + Learn +
-Due + Batch. With batching OFF the screens look exactly as without the add-on.
+Due with the Batch number in parentheses, for example `0 + 0 + 123 (22)`. The
+small eye to the left of these numbers hides the day's total (`0 + 0 + 22`, Batch
+in Due's place) and shows it again; the choice is remembered for your profile.
+With batching OFF the screens look exactly as without the add-on.
 
 **Settings** (Tools > Add-ons > Batch Reviews > Config):
 

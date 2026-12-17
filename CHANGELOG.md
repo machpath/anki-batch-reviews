@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.2
+
+- The bar above Show Answer now shows New + Learn + Due, with the Batch number in parentheses after Due, for example 0 + 0 + 123 (22): the batch is part of the day's reviews, not extra.
+- A small eye to the left of those numbers hides the day's total: the bar then shows New + Learn + Batch, for example 0 + 0 + 22. Click it again to show the total. The choice is remembered for your profile.
+
 ## 1.3.1
 
 - The deck list now shows how many reviews you have left today. While batching is
